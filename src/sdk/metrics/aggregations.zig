@@ -160,33 +160,32 @@ pub fn SumAggregation(comptime T: type) type {
 /// Aggregation state for last value aggregation
 pub fn LastValueAggregation(comptime T: type) type {
     return struct {
-        // zig doesn't support `?(i64|f64)` with atomic.
-        // zig only supports powers of 2 for the bit length with atomic.
-        /// the 65th bit is the optional flag; 0 == null; 1 == value
-        value: std.atomic.Value(u128) = .init(0),
+        /// Last recorded bits, valid only once `has_value` is set. T is
+        /// i64 or f64, both 64-bit; the null state is a separate flag
+        /// rather than a wider atomic.
+        value: std.atomic.Value(u64) = .init(0),
+        has_value: std.atomic.Value(bool) = .init(false),
 
         pub fn init() @This() {
             return .{
                 .value = .init(0),
+                .has_value = .init(false),
             };
         }
 
         pub fn record(self: *@This(), value: T) void {
-            const bits: u64 = @bitCast(value);
-            const guarded: u128 = @as(u128, bits) | (1 << 64);
-            self.value.store(guarded, .monotonic);
+            self.value.store(@bitCast(value), .monotonic);
+            self.has_value.store(true, .release);
         }
 
         pub fn getValue(self: *const @This()) ?T {
-            const guarded = self.value.load(.monotonic);
-            return if (guarded & (1 << 64) == 0)
-                null
-            else
-                @bitCast(@as(u64, @truncate(guarded)));
+            if (!self.has_value.load(.acquire)) return null;
+            return @bitCast(self.value.load(.monotonic));
         }
 
         pub fn reset(self: *@This()) void {
             self.value.store(0, .monotonic);
+            self.has_value.store(false, .release);
         }
     };
 }
@@ -201,9 +200,12 @@ pub fn HistogramAggregation(comptime T: type) type {
         start_timestamp: std.Io.Timestamp,
         record_min_max: bool,
 
-        // similar to LastValueAggregation, no support of optionals.
-        min: std.atomic.Value(u128) = .init(0),
-        max: std.atomic.Value(u128) = .init(0),
+        /// Extreme values as raw bits, valid only once the matching
+        /// `*_set` flag is set. Monotone CAS updates on the u64 bits.
+        min: std.atomic.Value(u64) = .init(0),
+        max: std.atomic.Value(u64) = .init(0),
+        min_set: std.atomic.Value(bool) = .init(false),
+        max_set: std.atomic.Value(bool) = .init(false),
 
         pub fn init(allocator: std.mem.Allocator, config: HistogramAggregationConfig) !@This() {
             const counts = try allocator.alloc(std.atomic.Value(u64), config.boundaries.len + 1);
@@ -229,35 +231,35 @@ pub fn HistogramAggregation(comptime T: type) type {
             _ = self.sum.fetchAdd(value, .monotonic);
 
             if (self.record_min_max) {
-                // Simple atomic min/max
+                // Simple atomic min/max on the raw bits.
                 const bits: u64 = @bitCast(value);
-                const value_guarded: u128 = @as(u128, bits) | (1 << 64);
 
-                // min will always be "decreasing", even if it changes
-                var expected_guarded = value_guarded;
-                while (self.min.cmpxchgWeak(expected_guarded, value_guarded, .acq_rel, .monotonic)) |new_expected| {
-                    if (new_expected & (1 << 64) == 0) {
-                        // new_expected was null, so retry to set the first value
-                        expected_guarded = new_expected;
-                    } else {
-                        // new_expected is a value, so we have to compare before we can try again.
-                        const expected: T = @bitCast(@as(u64, @truncate(new_expected)));
-                        if (value >= expected) break; // Min is already lower than our value.
-                        expected_guarded = new_expected;
+                // First writer installs the initial extreme; afterwards the
+                // CAS loops keep min monotone-decreasing and max
+                // monotone-increasing.
+                if (!self.min_set.load(.acquire)) {
+                    if (self.min.cmpxchgWeak(0, bits, .acq_rel, .monotonic) == null) {
+                        self.min_set.store(true, .release);
+                    }
+                }
+                if (!self.max_set.load(.acquire)) {
+                    if (self.max.cmpxchgWeak(0, bits, .acq_rel, .monotonic) == null) {
+                        self.max_set.store(true, .release);
                     }
                 }
 
-                expected_guarded = value_guarded;
-                while (self.max.cmpxchgWeak(expected_guarded, value_guarded, .acq_rel, .monotonic)) |new_expected| {
-                    if (new_expected & (1 << 64) == 0) {
-                        // new_expected was null, so retry to set the first value
-                        expected_guarded = new_expected;
-                    } else {
-                        // new_expected is a value, so we have to compare before we can try again.
-                        const expected: T = @bitCast(@as(u64, @truncate(new_expected)));
-                        if (value <= expected) break; // Max is already higher than our value.
-                        expected_guarded = new_expected;
-                    }
+                while (self.min_set.load(.acquire)) {
+                    const expected_bits = self.min.load(.monotonic);
+                    const expected: T = @bitCast(expected_bits);
+                    if (value >= expected) break; // Min is already lower than our value.
+                    if (self.min.cmpxchgWeak(expected_bits, bits, .acq_rel, .monotonic) == null) break;
+                }
+
+                while (self.max_set.load(.acquire)) {
+                    const expected_bits = self.max.load(.monotonic);
+                    const expected: T = @bitCast(expected_bits);
+                    if (value <= expected) break; // Max is already higher than our value.
+                    if (self.max.cmpxchgWeak(expected_bits, bits, .acq_rel, .monotonic) == null) break;
                 }
             }
 
@@ -309,19 +311,13 @@ pub fn HistogramAggregation(comptime T: type) type {
         }
 
         pub fn getMin(self: *const @This()) ?T {
-            const guarded = self.min.load(.monotonic);
-            return if (guarded & (1 << 64) == 0)
-                null
-            else
-                @bitCast(@as(u64, @truncate(guarded)));
+            if (!self.min_set.load(.acquire)) return null;
+            return @bitCast(self.min.load(.monotonic));
         }
 
         pub fn getMax(self: *const @This()) ?T {
-            const guarded = self.max.load(.monotonic);
-            return if (guarded & (1 << 64) == 0)
-                null
-            else
-                @bitCast(@as(u64, @truncate(guarded)));
+            if (!self.max_set.load(.acquire)) return null;
+            return @bitCast(self.max.load(.monotonic));
         }
 
         pub fn getBoundaries(self: *const @This()) []const f64 {
@@ -344,6 +340,8 @@ pub fn HistogramAggregation(comptime T: type) type {
             self.count.store(0, .monotonic);
             self.min.store(0, .monotonic);
             self.max.store(0, .monotonic);
+            self.min_set.store(false, .release);
+            self.max_set.store(false, .release);
             self.start_timestamp = std.Io.Clock.real.now(io);
         }
     };
