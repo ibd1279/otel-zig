@@ -28,7 +28,7 @@
 
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
 
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
@@ -37,10 +37,8 @@
     // internet connectivity.
     .dependencies = .{
         .protobuf = .{
-            // 0.17-compatible: Arwalk/zig-protobuf master (v5 line ported to
-            // the 0.17 build-system API), same rev aliniaai's port pinned.
-            .url = "git+https://github.com/Arwalk/zig-protobuf#9eb9912ae609147e5a3c3e8915ae048dc9398294",
-            .hash = "protobuf-5.0.0-0e82aitNKACdM38Q5mbHhtsB_4aar09scp05zAOKV-Ao",
+            .url = "git+https://github.com/Arwalk/zig-protobuf?ref=v7.0.0#8033e1eb3249a9e4d9b064d803504adddc2d89e1",
+            .hash = "protobuf-7.0.0-0e82al-1OwBluM-Yzp86AUg3dvrhHETggVKXt6s854le",
         },
         .httpx = .{
             .url = "git+https://github.com/muhammad-fiaz/httpx.zig?ref=0.2.3#1669823515a73d3870a8f60ebbbd172dfd5f3557",
